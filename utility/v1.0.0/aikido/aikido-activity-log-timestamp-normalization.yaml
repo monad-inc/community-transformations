@@ -1,0 +1,77 @@
+name: "Aikido Activity Log timestamp normalization"
+description: "Converts the Unix-epoch timestamp field of Aikido activity log records to an RFC 3339 UTC string. A genuine null stays JSON null, an absent field is not added, and a value that cannot be read as a time is passed through unchanged. Built for Aikido data received through the HTTP input, which does not get the parsing the native Aikido inputs apply; it also works on records from the native Aikido Activity Log inputs."
+author: "Monad"
+contributors:
+  - "https://github.com/behobu"
+inputs:
+  - "monad-http"
+  - "aikido-activity-log"
+  - "aikido-oauth-activity-log"
+tags:
+  - "v1.0.0"
+  - "aikido"
+  - "activity-log"
+  - "audit"
+  - "timestamp"
+  - "normalization"
+config:
+  operations:
+    - operation: "jq"
+      arguments:
+        key: ""
+        query: |
+          # Aikido activity log records (GET /api/public/v1/report/activityLog) carry
+          # one timestamp, `timestamp`, as Unix epoch seconds.
+          #
+          # Input:  {"id": 1, "timestamp": 1713586140, "action": "closed", ...}
+          # Output: {"id": 1, "timestamp": "2024-04-20T04:09:00Z", "action": "closed", ...}
+          #
+          # Senders posting to the HTTP input sometimes re-encode timestamps, so epoch
+          # milliseconds/microseconds/nanoseconds, numeric strings, and ISO 8601 strings
+          # with an offset are accepted too.
+
+          # Convert one Aikido timestamp value to an RFC 3339 UTC string.
+          #   null                         -> null (genuine nulls are preserved)
+          #   number or numeric string     -> Unix epoch; the unit (s, ms, us, ns) is
+          #                                   inferred from magnitude
+          #   ISO 8601 string (any offset) -> normalized to UTC
+          #   anything else ("" etc.)      -> returned unchanged, never dropped
+          # Output is YYYY-MM-DDTHH:MM:SSZ, with .sss milliseconds only when the
+          # source value carries a sub-second part.
+          def to_rfc3339:
+            def _secs($n):
+              if   ($n | fabs) >= 1e17 then $n / 1e9
+              elif ($n | fabs) >= 1e14 then $n / 1e6
+              elif ($n | fabs) >= 1e11 then $n / 1e3
+              else $n end;
+            def _fmt($s):
+              ($s | floor) as $whole
+              | ((($s - $whole) * 1000) | round) as $ms
+              | ($whole | strftime("%Y-%m-%dT%H:%M:%S"))
+                + (if $ms > 0 then "." + ("00\($ms)" | .[-3:]) else "" end) + "Z";
+            . as $v
+            | if $v == null then null
+              elif ($v | type) == "number" then _fmt(_secs($v))
+              elif ($v | type) == "string" then
+                if ($v | test("^-?[0-9]+(\\.[0-9]+)?$")) then _fmt(_secs($v | tonumber))
+                else
+                  ([$v | ascii_upcase | capture("^(?<d>[0-9]{4}-[0-9]{2}-[0-9]{2})(?:[T ](?<t>[0-9]{2}:[0-9]{2}(?::[0-9]{2})?)(?:[.,](?<f>[0-9]+))?)? ?(?<z>Z|UTC|[+-][0-9]{2}(?::?[0-9]{2})?)?$")] | first) as $m
+                  | if $m == null then $v
+                    else
+                      (($m.t // "00:00:00") | if length == 5 then . + ":00" else . end) as $t
+                      | (($m.z // "Z") | if . == "Z" or . == "UTC" then 0
+                          else (.[1:] | gsub(":"; "")) as $o
+                            | (if .[0:1] == "-" then -1 else 1 end)
+                              * (($o[0:2] | tonumber) * 3600 + ((if ($o | length) >= 4 then $o[2:4] else "00" end) | tonumber) * 60)
+                          end) as $off
+                      | _fmt((($m.d + "T" + $t + "Z") | fromdateiso8601) - $off + ((("0." + ($m.f // "0")) | tonumber)))
+                    end
+                end
+              else $v end;
+
+          # Rewrite only the listed fields that are present; absent fields stay absent
+          # and every other field passes through untouched.
+          def convert_fields($keys):
+            reduce $keys[] as $k (.; if has($k) then .[$k] |= to_rfc3339 else . end);
+
+          convert_fields(["timestamp"])
