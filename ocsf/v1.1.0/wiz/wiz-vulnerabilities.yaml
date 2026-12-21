@@ -1,8 +1,9 @@
-name: "Wiz Vulnerabilities to OCSF"
-description: "Transforms Wiz Vulnerabilities into OCSF Schema"
+name: "Wiz Vulnerabilities to OCSF v1.1.0"
+description: "Transforms Wiz Vulnerabilities into the OCSF v1.1.0 Vulnerability Finding class (class_uid 2002)."
 author: "Monad"
 contributors:
   - "https://github.com/Credgate"
+  - "https://github.com/behobu"
 inputs:
   - "wiz-vulnerabilities"
 tags:
@@ -132,40 +133,46 @@ config:
                   else []
                   end
                 ),
+                "remediation": (
+                  if (.remediation // .Remediation) then {
+                    "desc": (.remediation // .Remediation)
+                  }
+                  else null
+                  end
+                ),
                 "vendor_name": "Wiz"
               }
             ],
           
             # Resource details
-            "resources": [
-              {
-                "uid": (.vulnerableAsset.id // .AssetID),
-                "name": (.vulnerableAsset.name // .AssetName),
-                "type": (.vulnerableAsset.type // .OperatingSystem // "Unknown"),
-                "cloud_partition": (.vulnerableAsset.cloudPlatform // .CloudPlatform),
-                "region": (.vulnerableAsset.region // .AssetRegion),
-                "data": {
-                  "provider_unique_id": (.vulnerableAsset.providerUniqueId // .ProviderUniqueId),
-                  "status": (.vulnerableAsset.status // .Status),
-                  "ip_addresses": (.vulnerableAsset.ipAddresses // .IpAddresses),
-                  "image": (
-                    if .vulnerableAsset.imageId then {
-                      "id": .vulnerableAsset.imageId,
-                      "registry": .vulnerableAsset.registry.name,
-                      "repository": .vulnerableAsset.repository.name
-                    }
-                    else null
-                    end
-                  )
-                },
-                "labels": (
-                  if .vulnerableAsset.tags then [.vulnerableAsset.tags | to_entries[] | {key: .key, value: (.value | tostring)}]
-                  elif .Tags then [.Tags | to_entries[] | {key: .key, value: (.value | tostring)}]
-                  else []
+            "resource": {
+              "uid": (.vulnerableAsset.id // .AssetID),
+              "name": (.vulnerableAsset.name // .AssetName),
+              "type": (.vulnerableAsset.type // .OperatingSystem // "Unknown"),
+              "cloud_partition": (.vulnerableAsset.cloudPlatform // .CloudPlatform),
+              "region": (.vulnerableAsset.region // .AssetRegion),
+              "data": {
+                "provider_unique_id": (.vulnerableAsset.providerUniqueId // .ProviderUniqueId),
+                "cloud_provider_url": (.vulnerableAsset.cloudProviderURL // .CloudProviderURL),
+                "status": (.vulnerableAsset.status // .Status),
+                "ip_addresses": (.vulnerableAsset.ipAddresses // .IpAddresses),
+                "image": (
+                  if .vulnerableAsset.imageId then {
+                    "id": .vulnerableAsset.imageId,
+                    "registry": .vulnerableAsset.registry.name,
+                    "repository": .vulnerableAsset.repository.name
+                  }
+                  else null
                   end
                 )
-              }
-            ],
+              },
+              "labels": (
+                if .vulnerableAsset.tags then [.vulnerableAsset.tags | to_entries[] | {key: .key, value: (.value | tostring)}]
+                elif .Tags then [.Tags | to_entries[] | {key: .key, value: (.value | tostring)}]
+                else []
+                end
+              )
+            },
           
             # Cloud details
             "cloud": {
@@ -176,20 +183,6 @@ config:
                 "name": (.vulnerableAsset.subscriptionName // .SubscriptionName)
               }
             },
-          
-            # Evidence/Remediation
-            "evidences": (
-              [
-                (if (.remediation // .Remediation) then {
-                  "type": "remediation",
-                  "data": {"text": (.remediation // .Remediation)}
-                } else empty end),
-                (if .CloudProviderURL then {
-                  "type": "resource_link",
-                  "data": {"url": .CloudProviderURL}
-                } else empty end)
-              ] | select(length > 0)
-            ),
           
             # Metadata
             "metadata": {
@@ -236,13 +229,5 @@ config:
             "raw_data": (. | tostring),
           
             # Additional OCSF fields
-            "confidence_id": 3,  # High confidence
-            "impact_id": (
-              if (.vendorSeverity // .VendorSeverity) == "CRITICAL" or (.vendorSeverity // .VendorSeverity) == "Critical" then 5
-              elif (.vendorSeverity // .VendorSeverity) == "HIGH" or (.vendorSeverity // .VendorSeverity) == "High" then 4
-              elif (.vendorSeverity // .VendorSeverity) == "MEDIUM" or (.vendorSeverity // .VendorSeverity) == "Medium" then 3
-              elif (.vendorSeverity // .VendorSeverity) == "LOW" or (.vendorSeverity // .VendorSeverity) == "Low" then 2
-              else 0
-              end
-            )
+            "confidence_id": 3  # High confidence
           }
