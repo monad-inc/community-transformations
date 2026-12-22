@@ -1,8 +1,9 @@
-name: "Wiz Cloud Config Findings to OCSF"
-description: "Transforms Wiz Cloud Config Findings into OCSF Schema"
+name: "Wiz Cloud Config Findings to OCSF v1.1.0"
+description: "Transforms Wiz Cloud Config Findings into the OCSF v1.1.0 Compliance Finding (2003) class."
 author: "Monad"
 contributors:
   - "https://github.com/Credgate"
+  - "https://github.com/behobu"
 inputs:
   - "wiz-cloud-configuration-findings"
 tags:
@@ -89,7 +90,26 @@ config:
                 "vendor_name": "Wiz",
                 "version": "1.0"
               },
+              "profiles": ["cloud"],
               "version": "1.1.0"
+            },
+
+            # Compliance (required): the first security sub-category is the control
+            "compliance": {
+              "control": ((.securitySubCategories // [])[0].title // null),
+              "standards": ([ (.securitySubCategories // [])[] | .category.framework.name // empty ] | unique),
+              "status": (.result // null),
+              "status_id": ({ "PASS": 1, "FAIL": 3 }[(.result // "") | ascii_upcase] // 0)
+            },
+
+            # Cloud (required, cloud profile): provider comes from the subscription
+            "cloud": {
+              "provider": (.resource.subscription.cloudProvider // "Other"),
+              "region": (.resource.region // null),
+              "account": {
+                "uid": (.resource.subscription.externalId // null),
+                "name": (.resource.subscription.name // null)
+              }
             },
           
             # Message and Resource details
@@ -98,30 +118,16 @@ config:
               "type": (.resource.type // null),
               "uid": (.resource.id // null),
               "name": (.resource.name // null),
-              "labels": (if .resource.labels then (.resource.labels | to_entries | map(.value)) else [] end),
-              "owner": (.resource | if .owner then {
-                "name": (.owner // null),
-                "uid": (.ownerId // null),
-                "type_id": (
-                  if .ownerType == "ADMIN" then 2
-                  elif .ownerType == "SYSTEM" then 3
-                  elif .ownerType == "USER" then 1
-                  else 0 
-                  end
-                ),
-                "type": (.ownerType // null)
-              } else null end),
-              "cloud": {
-                "provider": (.resource.cloudPlatform // null),
-                "account": {
-                  "uid": (.resource.subscription.externalId // null)
-                },
-                "region": (.resource.region // null)
-              }
+              "labels": (
+                if ((.resource.tags // []) | type) == "array" and ((.resource.tags // []) | length) > 0
+                then [ .resource.tags[] | select(.key != null) | "\(.key):\(.value // "")" ]
+                else null end
+              ),
+              "region": (.resource.region // null)
             },
           
             # Remediation and Status
-            "remediation": (.remediation // null),
+            "remediation": (if .remediation then { "desc": .remediation } else null end),
             "status": (.status // null),
             "status_id": (
               if .status == "OPEN" then 1
@@ -133,7 +139,7 @@ config:
             # Raw data and Observables
             "raw_data": (. | tostring),
             "observables": [{
-              "name": "resource_id",
+              "name": "resource.uid",
               "value": (.targetExternalId // null),
               "type": "Resource UID",
               "type_id": 10

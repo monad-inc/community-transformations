@@ -102,7 +102,7 @@ config:
 
               # --- Cloud (REQUIRED for this class; provider required in-object) ---
               "cloud": {
-                "provider": ($res.cloudPlatform // "Other"),
+                "provider": ($res.subscription.cloudProvider // "Other"),
                 "region": ($res.region // null),
                 "account": {
                   "uid": ($res.subscription.externalId // null),
@@ -117,8 +117,7 @@ config:
                 "desc": ($rule.description // null),
                 "types": [ "Configuration" ],
                 "first_seen_time": to_epoch_ms($r.firstSeenAt),
-                "modified_time": to_epoch_ms($r.updatedAt),
-                "src_url": ($rule.shortId // null)
+                "modified_time": to_epoch_ms($r.updatedAt)
               },
 
               # --- OSINT (REQUIRED for this class; no indicators for config findings) ---
@@ -141,21 +140,10 @@ config:
                 "uid": ($res.providerId // $res.id // null),
                 "name": ($res.name // null),
                 "region": ($res.region // null),
-                "cloud_partition": ($res.cloudPlatform // null),
                 "labels": (
-                  if $res.labels
-                  then ($res.labels | to_entries | map("\(.key):\(.value)"))
+                  if (($res.tags // []) | type) == "array" and (($res.tags // []) | length) > 0
+                  then [ $res.tags[] | select(.key != null) | "\(.key):\(.value // "")" ]
                   else null end
-                ),
-                "owner": (
-                  if $res.owner then {
-                    "name": ($res.owner // null),
-                    "uid": ($res.ownerId // null),
-                    "type": ($res.ownerType // null),
-                    "type_id": (
-                      { "USER": 1, "ADMIN": 2, "SYSTEM": 3 }[($res.ownerType // "") | ascii_upcase] // 0
-                    )
-                  } else null end
                 )
               },
               "observables": [
