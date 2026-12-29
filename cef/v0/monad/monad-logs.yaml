@@ -21,42 +21,107 @@ config:
           # the shared CEF Serializer (T2) owns all escaping. Emit FINAL-FORM values:
           #   severity: integer 0-10; time fields: epoch-MILLISECONDS;
           #   custom slots cs*/cn* always paired with their *Label.
+          #
+          # Handles three record shapes:
+          #   API log v1.1.0 (current): nested actor / request / response
+          #   API log v1.0.0 (legacy):  flat method / resource / status / user_email
+          #   Pipeline log:             level / msg / node_id / pipeline_id, no HTTP request
+          # Pipeline logs must be mapped, not passed through: the Serializer renders a
+          # record without _cef as "CEF:0|null|null|...".
           . as $r
           | def to_epoch_ms($ts):
               if $ts == null then null
               elif ($ts | type) == "number" then (if $ts > 1e12 then $ts else ($ts * 1000) end | floor)
               else (($ts | gsub("\\.[0-9]+Z?$"; "Z") | fromdateiso8601) * 1000)
               end;
-            ($r.status | tonumber) as $status
-          | {
-              _cef: {
-                vendor: "Monad",
-                product: "Monad Organization Logs",
-                version: ($r.log_version // ""),
-                signature_id: $r.method,
-                name: ("Monad API " + $r.method + " " + $r.resource),
-                severity: (
-                  if   $status >= 500 then 8
-                  elif $status >= 400 then 5
-                  else 2
-                  end
-                ),
-                extension: ({
-                  rt: to_epoch_ms($r.timestamp),
-                  suser: $r.user_email,
-                  src: $r.client_ip,
-                  requestMethod: $r.method,
-                  request: $r.resource,
-                  act: $r.method,
-                  outcome: (if $status >= 200 and $status < 400 then "SUCCESS" else "FAILURE" end),
-                  cn1: $status,
-                  cn1Label: "httpStatusCode",
-                  cs1: $r.log_version,
-                  cs1Label: "logVersion",
-                  cs2: $r.additional_info,
-                  cs2Label: "additionalInfo",
-                  cs3: $r.id,
-                  cs3Label: "requestId"
-                } | with_entries(select(.value != null and .value != "")))
-              }
-            }
+            # request.ip is the raw X-Forwarded-For header: client first, may be empty.
+            def client_ip($s):
+              if ($s | type) == "string" then ($s | split(",")[0] // "" | gsub("^\\s+|\\s+$"; "")) else null end;
+            # A custom slot and its label, or nothing when the value is absent.
+            def slot($key; $label; $value):
+              if $value == null or $value == "" then {} else { ($key): $value, ($key + "Label"): $label } end;
+            # v4 calls are logged as POST whatever the caller sent, with the gRPC method
+            # as the resource ("/monad.api.v4.OutputsService/DeleteOutput"). Take the
+            # verb from the method name; everything else keeps the logged method.
+            def verb($method; $resource):
+              if ($resource | type) == "string" and ($resource | startswith("/monad.api.")) then
+                ($resource | split("/") | last)
+                | if test("^(Get|List|Stream)") then "GET"
+                  elif test("^Update") then "PATCH"
+                  elif test("^(Delete|Remove|Revoke|Unshare|Cancel)") then "DELETE"
+                  else $method end
+              else $method end;
+            if ($r.request.method // $r.method) != null then
+              ($r.request // {
+                method: $r.method, resource: $r.resource, ip: $r.client_ip,
+                user_agent: $r.client_info, request_id: $r.id
+              }) as $q
+              | ($r.actor // { email: $r.user_email }) as $a
+              | verb($q.method; $q.resource) as $verb
+              | (($r.response.status // $r.status) | if . == null then null else tonumber end) as $status
+              | ($r.version // $r.log_version) as $version
+              | {
+                  _cef: {
+                    vendor: "Monad",
+                    product: "Monad Organization Logs",
+                    version: ($version // ""),
+                    signature_id: $verb,
+                    name: ("Monad API " + $verb + " " + ($q.resource // "")),
+                    severity: (
+                      if   $status == null then 2
+                      elif $status >= 500 then 8
+                      elif $status >= 400 then 5
+                      else 2
+                      end
+                    ),
+                    extension: (({
+                      rt: to_epoch_ms($r.timestamp),
+                      cat: "api",
+                      suser: (if ($a.email // "") != "" then $a.email else $a.name end),
+                      suid: $a.id,
+                      src: client_ip($q.ip),
+                      requestMethod: $q.method,
+                      request: $q.resource,
+                      requestClientApplication: $q.user_agent,
+                      act: $verb,
+                      outcome: (
+                        if $status == null then null
+                        elif $status >= 200 and $status < 400 then "SUCCESS"
+                        else "FAILURE" end
+                      )
+                    } | with_entries(select(.value != null and .value != "")))
+                      + slot("cn1"; "httpStatusCode"; $status)
+                      + slot("cn2"; "durationMs"; $r.response.duration_ms)
+                      + slot("cs1"; "logVersion"; $version)
+                      + slot("cs2"; "additionalInfo"; $r.additional_info)
+                      + slot("cs3"; "requestId"; $q.request_id)
+                      + slot("cs4"; "authMethod"; $a.auth_method)
+                      + slot("cs5"; "organizationId"; $r.organization.id))
+                  }
+                }
+            else
+              ($r.level // "info" | ascii_downcase | if . == "warning" then "warn" else . end) as $level
+              | {
+                  _cef: {
+                    vendor: "Monad",
+                    product: "Monad Organization Logs",
+                    version: ($r.version // ""),
+                    signature_id: ("pipeline." + $level),
+                    name: ("Monad pipeline " + $level),
+                    severity: ({ "debug": 1, "info": 2, "warn": 5, "error": 7, "dpanic": 9, "panic": 9, "fatal": 9 }[$level] // 2),
+                    extension: (({
+                      rt: to_epoch_ms($r.timestamp),
+                      cat: "pipeline",
+                      msg: $r.msg,
+                      act: $r.context.operation,
+                      reason: $r.context.code
+                    } | with_entries(select(.value != null and .value != "")))
+                      + slot("cs1"; "pipelineId"; $r.pipeline_id)
+                      + slot("cs2"; "pipelineName"; $r.pipeline_name)
+                      + slot("cs3"; "nodeId"; $r.node_id)
+                      + slot("cs4"; "nodeName"; $r.node_name)
+                      + slot("cs5"; "organizationId"; $r.org_id)
+                      + slot("cs6"; "service"; $r.service))
+                  }
+                }
+            end
