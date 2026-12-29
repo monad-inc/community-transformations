@@ -47,6 +47,17 @@ config:
                   end
               end
             else null end;
+          # v4 calls are logged as POST whatever the caller sent, with the gRPC method
+          # as the resource ("/monad.api.v4.OutputsService/DeleteOutput"). Take the
+          # verb from the method name; everything else keeps the logged method.
+          def verb($method; $resource):
+            if ($resource | type) == "string" and ($resource | startswith("/monad.api.")) then
+              ($resource | split("/") | last)
+              | if test("^(Get|List|Stream)") then "GET"
+                elif test("^Update") then "PATCH"
+                elif test("^(Delete|Remove|Revoke|Unshare|Cancel)") then "DELETE"
+                else $method end
+            else $method end;
 
           . as $r
           # API log v1.1.0 (current producer) nests request/response/actor;
@@ -55,12 +66,13 @@ config:
           | ($r.request // $r) as $q
           | ($r.response.status // $r.status) as $code
           | if $q.method == null then . else
-            (
-              if   $q.method == "GET"    then 2   # Read
-              elif $q.method == "POST"   then 1   # Create
-              elif $q.method == "PATCH"  then 3   # Update
-              elif $q.method == "PUT"    then 3   # Update
-              elif $q.method == "DELETE" then 4   # Delete
+            verb($q.method; $q.resource) as $verb
+          | (
+              if   $verb == "GET"    then 2   # Read
+              elif $verb == "POST"   then 1   # Create
+              elif $verb == "PATCH"  then 3   # Update
+              elif $verb == "PUT"    then 3   # Update
+              elif $verb == "DELETE" then 4   # Delete
               else 99                             # Other
               end
             ) as $activity_id
@@ -98,7 +110,7 @@ config:
                 }
               },
               "api": {
-                "operation": $q.method,
+                "operation": $verb,
                 "request": {
                   "uid": ($q.request_id // $r.id)
                 },

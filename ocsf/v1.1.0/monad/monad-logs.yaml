@@ -46,6 +46,17 @@ config:
                   end
               end
             else null end;
+          # v4 calls are logged as POST whatever the caller sent, with the gRPC method
+          # as the resource ("/monad.api.v4.OutputsService/DeleteOutput"). Take the
+          # verb from the method name; everything else keeps the logged method.
+          def verb($method; $resource):
+            if ($resource | type) == "string" and ($resource | startswith("/monad.api.")) then
+              ($resource | split("/") | last)
+              | if test("^(Get|List|Stream)") then "GET"
+                elif test("^Update") then "PATCH"
+                elif test("^(Delete|Remove|Revoke|Unshare|Cancel)") then "DELETE"
+                else $method end
+            else $method end;
 
           # API log v1.1.0 (current producer) nests request/response/actor;
           # flatten it to the legacy v1.0.0 field names this mapping reads.
@@ -59,13 +70,14 @@ config:
            else . end)
           # Pipeline logs carry no HTTP request and are not API Activity.
           | if .method == null then . else
-          {
+          verb(.method; .resource) as $verb
+          | {
             "activity_id": (
-              if .method == "GET" then 2      # Read
-              elif .method == "POST" then 1    # Create
-              elif .method == "PATCH" then 3   # Update
-              elif .method == "PUT" then 3     # Update
-              elif .method == "DELETE" then 4  # Delete
+              if $verb == "GET" then 2      # Read
+              elif $verb == "POST" then 1    # Create
+              elif $verb == "PATCH" then 3   # Update
+              elif $verb == "PUT" then 3     # Update
+              elif $verb == "DELETE" then 4  # Delete
               else 99                         # Other
               end
             ),
@@ -76,7 +88,7 @@ config:
               }
             },
             "api": {
-              "operation": .method,
+              "operation": $verb,
               "request": {
                 "uid": .id,
                 "protocol": "HTTP",
@@ -105,11 +117,11 @@ config:
             },
             "severity_id": 0,
             "type_uid": (6003 * 100 + (
-              if .method == "GET" then 2      # Read
-              elif .method == "POST" then 1    # Create
-              elif .method == "PATCH" then 3   # Update
-              elif .method == "PUT" then 3     # Update
-              elif .method == "DELETE" then 4  # Delete
+              if $verb == "GET" then 2      # Read
+              elif $verb == "POST" then 1    # Create
+              elif $verb == "PATCH" then 3   # Update
+              elif $verb == "PUT" then 3     # Update
+              elif $verb == "DELETE" then 4  # Delete
               else 99                         # Other
               end
             )),
