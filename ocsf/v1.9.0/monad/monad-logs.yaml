@@ -108,7 +108,7 @@ config:
               },
               "src_endpoint": {
                 # request.ip is the raw X-Forwarded-For header: client first.
-                "ip": (($q.ip // $r.client_ip) | if type == "string" then (split(",")[0] | gsub("^\\s+|\\s+$"; "")) else . end)
+                "ip": (($q.ip // $r.client_ip) | if type == "string" then (split(",")[0] // "" | gsub("^\\s+|\\s+$"; "") | if . == "" then null else . end) else . end)
               },
               "http_request": {
                 "http_method": $q.method,

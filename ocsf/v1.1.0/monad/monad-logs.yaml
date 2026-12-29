@@ -54,7 +54,7 @@ config:
                user_email: (.actor.email // .actor.name),
                resource: .request.resource, method: .request.method,
                status: .response.status, client_info: .request.user_agent,
-               client_ip: (.request.ip | if type == "string" then (split(",")[0] | gsub("^\\s+|\\s+$"; "")) else . end),
+               client_ip: (.request.ip | if type == "string" then (split(",")[0] // "" | gsub("^\\s+|\\s+$"; "") | if . == "" then null else . end) else . end),
                log_version: .version }
            else . end)
           # Pipeline logs carry no HTTP request and are not API Activity.
