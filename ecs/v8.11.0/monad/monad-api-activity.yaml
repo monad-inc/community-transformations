@@ -16,93 +16,126 @@ config:
       arguments:
         key: ""
         query: |
-          # ECS Transformation for Monad API Activity
+          # Monad Organization Logs -> ECS v8.11.0 (nested document)
           #
-          # Field Mappings:
-          #   .timestamp      -> @timestamp
-          #   .id             -> event.id
-          #   .user_email     -> user.email
-          #   .resource       -> url.path
-          #   .method         -> http.request.method
-          #   .status         -> http.response.status_code
-          #   .client_info    -> user_agent.original
-          #   .client_ip      -> client.ip
-          #   .additional_info -> labels.additional_info (if not null)
-          #   .log_version    -> labels.log_version
-
-          # Helper function to determine event outcome based on HTTP status code
-          def determine_outcome:
-            if . >= 200 and . < 400 then "success"
-            elif . >= 400 and . < 500 then "failure"
-            else "failure"
-            end;
-
-          # Helper function to build labels for unmapped fields
-          def build_labels:
-            {log_version: .log_version} +
-            (if .additional_info != null then {additional_info: (.additional_info | tostring)} else {} end);
-
-          # Helper function to determine event action from HTTP method
-          def method_to_action:
-            if . == "GET" then "access"
-            elif . == "POST" then "creation"
-            elif . == "PUT" then "change"
-            elif . == "PATCH" then "change"
-            elif . == "DELETE" then "deletion"
-            else "access"
-            end;
-
-          {
-            # ECS Version
-            ecs: {
-              version: "8.11.0"
-            },
-
-            # Base fields - Primary timestamp
-            "@timestamp": .timestamp,
-
-            # Event fields
-            event: {
-              kind: "event",
-              category: ["web"],
-              type: [(.method | method_to_action)],
-              action: "\(.method) \(.resource)",
-              id: .id,
-              outcome: (.status | determine_outcome),
-              provider: "monad",
-              dataset: "monad.api_activity"
-            },
-
-            # HTTP fields
-            http: {
-              request: {
-                method: .method
-              },
-              response: {
-                status_code: (.status | floor)
-              }
-            },
-
-            # URL fields
-            url: {
-              path: .resource
-            },
-
-            # User fields
-            user: {
-              email: .user_email
-            },
-
-            # Client fields
-            client: {
-              ip: .client_ip
-            },
-
-            # User agent fields
-            user_agent: {
-              original: .client_info
-            },
-
-            # Preserve unmapped fields in labels
-            labels: build_labels
-          }
+          # Handles three record shapes:
+          #   API log v1.1.0 (current): nested actor / request / response
+          #   API log v1.0.0 (legacy):  flat method / resource / status / user_email
+          #   Pipeline log:             level / msg / node_id / pipeline_id, no HTTP request
+          . as $r
+          | def nz: if . == "" then null else . end;
+            def is_ip($s):
+              ($s | type) == "string"
+              and ($s | test("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$|:"));
+            # request.ip is the raw X-Forwarded-For header: client first, may be empty.
+            def client_ip($s):
+              if ($s | type) == "string"
+              then ($s | split(",")[0] // "" | gsub("^\\s+|\\s+$"; "") | if is_ip(.) then . else null end)
+              else null end;
+            # v4 calls are logged as POST whatever the caller sent, with the gRPC method
+            # as the resource ("/monad.api.v4.OutputsService/DeleteOutput"). Take the
+            # verb from the method name; everything else keeps the logged method.
+            def verb($method; $resource):
+              if ($resource | type) == "string" and ($resource | startswith("/monad.api.")) then
+                ($resource | split("/") | last)
+                | if test("^(Get|List|Stream)") then "GET"
+                  elif test("^Update") then "PATCH"
+                  elif test("^(Delete|Remove|Revoke|Unshare|Cancel)") then "DELETE"
+                  else $method end
+              else $method end;
+            if ($r.request.method // $r.method) != null then
+              ($r.request // {
+                method: $r.method, resource: $r.resource, ip: $r.client_ip,
+                user_agent: $r.client_info, request_id: $r.id
+              }) as $q
+              | ($r.actor // { email: $r.user_email }) as $a
+              | verb($q.method; $q.resource) as $verb
+              | (($r.response.status // $r.status) | if . == null then null else (tonumber | floor) end) as $status
+              | client_ip($q.ip) as $ip
+              | {
+                  "@timestamp": $r.timestamp,
+                  ecs: { version: "8.11.0" },
+                  event: {
+                    kind: "event",
+                    category: ["api"],
+                    type: [{
+                      "GET": "access",
+                      "POST": "creation",
+                      "PUT": "change",
+                      "PATCH": "change",
+                      "DELETE": "deletion"
+                    }[$verb] // "info"],
+                    action: ($verb + " " + ($q.resource // "")),
+                    id: ($q.request_id | nz),
+                    outcome: (
+                      if $status == null then "unknown"
+                      elif $status >= 200 and $status < 400 then "success"
+                      else "failure" end
+                    ),
+                    duration: ($r.response.duration_ms | if . == null then null else . * 1000000 end),
+                    provider: "monad",
+                    dataset: "monad.api_activity"
+                  },
+                  http: {
+                    request: { method: $q.method, id: ($q.request_id | nz) },
+                    response: { status_code: $status }
+                  },
+                  url: { path: $q.resource },
+                  user: {
+                    id: ($a.id | nz),
+                    name: ($a.name | nz),
+                    email: ($a.email | nz),
+                    roles: [$a.role.name | nz]
+                  },
+                  organization: { id: ($r.organization.id | nz) },
+                  client: { ip: $ip },
+                  user_agent: { original: ($q.user_agent | nz) },
+                  related: {
+                    user: ([$a.email, $a.name, $a.id] | map(select(. != null and . != "")) | unique),
+                    ip: [$ip]
+                  },
+                  labels: {
+                    log_version: ($r.version // $r.log_version),
+                    auth_method: ($a.auth_method | nz),
+                    additional_info: ($r.additional_info | if . == null then null else tostring end)
+                  }
+                }
+            else
+              ($r.level // "" | ascii_downcase) as $level
+              | ($level | IN("error", "dpanic", "panic", "fatal")) as $is_error
+              # No event.category fits a pipeline log, and event.type is only valid with one:
+              # log.level carries the severity.
+              | {
+                  "@timestamp": $r.timestamp,
+                  ecs: { version: "8.11.0" },
+                  message: $r.msg,
+                  log: { level: ($level | nz) },
+                  event: {
+                    kind: "event",
+                    action: ($r.context.operation | nz),
+                    provider: "monad",
+                    dataset: "monad.pipeline_logs"
+                  },
+                  error: (
+                    if $is_error then
+                      { message: ($r.context.details // $r.error // $r.msg), code: ($r.context.code | nz) }
+                    else null end
+                  ),
+                  service: { name: ($r.service | nz), version: ($r.version | nz) },
+                  organization: { id: ($r.org_id | nz) },
+                  monad: {
+                    pipeline: { id: ($r.pipeline_id | nz), name: ($r.pipeline_name | nz) },
+                    node: {
+                      id: ($r.node_id | nz), name: ($r.node_name | nz),
+                      class: ($r.class | nz), type: ($r.type | nz)
+                    },
+                    resource: { id: ($r.context.resource.id | nz), type: ($r.context.resource.type | nz) }
+                  }
+                }
+            end
+          | walk(
+              if type == "object" then with_entries(select(.value != null and .value != {} and .value != []))
+              elif type == "array" then map(select(. != null))
+              else .
+              end
+            )
