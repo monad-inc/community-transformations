@@ -47,20 +47,39 @@ config:
                   end
               end
             else null end;
+          # v4 calls are logged as POST whatever the caller sent, with the gRPC method
+          # as the resource ("/monad.api.v4.OutputsService/DeleteOutput"). Take the
+          # verb from the method name; everything else keeps the logged method.
+          def verb($method; $resource):
+            if ($resource | type) == "string" and ($resource | startswith("/monad.api.")) then
+              ($resource | split("/") | last)
+              | if test("^(Get|List|Stream)") then "GET"
+                elif test("^Update") then "PATCH"
+                elif test("^(Delete|Remove|Revoke|Unshare|Cancel)") then "DELETE"
+                else $method end
+            else $method end;
 
           . as $r
+          # API log v1.1.0 (current producer) nests request/response/actor;
+          # legacy v1.0.0 was flat. Pipeline logs (log_type "pipeline") carry
+          # no HTTP request and are not API Activity: pass them through as-is.
+          | ($r.request // $r) as $q
+          | ($r.response.status // $r.status) as $code
+          | if $q.method == null then . else
+            verb($q.method; $q.resource) as $verb
           | (
-              if   $r.method == "GET"    then 2   # Read
-              elif $r.method == "POST"   then 1   # Create
-              elif $r.method == "PATCH"  then 3   # Update
-              elif $r.method == "PUT"    then 3   # Update
-              elif $r.method == "DELETE" then 4   # Delete
+              if   $verb == "GET"    then 2   # Read
+              elif $verb == "POST"   then 1   # Create
+              elif $verb == "PATCH"  then 3   # Update
+              elif $verb == "PUT"    then 3   # Update
+              elif $verb == "DELETE" then 4   # Delete
               else 99                             # Other
               end
             ) as $activity_id
           | (
-              if   ($r.status | tonumber) >= 500 then 4   # High
-              elif ($r.status | tonumber) >= 400 then 3   # Medium
+              if   $code == null then 0                    # Unknown
+              elif ($code | tonumber) >= 500 then 4   # High
+              elif ($code | tonumber) >= 400 then 3   # Medium
               else 1                                       # Informational
               end
             ) as $severity_id
@@ -76,7 +95,7 @@ config:
                 "product": {
                   "name": "Monad",
                   "vendor_name": "Monad",
-                  "version": ($r.log_version // "unknown")
+                  "version": ($r.log_version // $r.version // "unknown")
                 },
                 "version": "1.9.0"
               },
@@ -85,26 +104,28 @@ config:
               },
               "actor": {
                 "user": {
-                  "name": $r.user_email,
-                  "email_addr": $r.user_email
+                  "name": ($r.actor.name // $r.actor.email // $r.user_email),
+                  "email_addr": ($r.actor.email // $r.user_email),
+                  "uid": $r.actor.id
                 }
               },
               "api": {
-                "operation": $r.method,
+                "operation": $verb,
                 "request": {
-                  "uid": $r.id
+                  "uid": ($q.request_id // $r.id)
                 },
                 "response": {
-                  "code": ($r.status | tonumber)
+                  "code": ($code | if . == null then null else tonumber end)
                 }
               },
               "src_endpoint": {
-                "ip": $r.client_ip
+                # request.ip is the raw X-Forwarded-For header: client first.
+                "ip": (($q.ip // $r.client_ip) | if type == "string" then (split(",")[0] // "" | gsub("^\\s+|\\s+$"; "") | if . == "" then null else . end) else . end)
               },
               "http_request": {
-                "http_method": $r.method,
-                "url": { "path": $r.resource },
-                "user_agent": $r.client_info
+                "http_method": $q.method,
+                "url": { "path": $q.resource },
+                "user_agent": ($q.user_agent // $r.client_info)
               },
               "osint": [],
               "unmapped": (
@@ -112,3 +133,4 @@ config:
                 | with_entries(select(.value != null))
               )
             }
+            end

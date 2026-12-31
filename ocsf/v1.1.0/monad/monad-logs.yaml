@@ -1,8 +1,9 @@
-name: "Monad Organization Logs to OCSF"
-description: "Transforms Monad Organization Logs into OCSF Schema"
+name: "Monad Organization Logs to OCSF v1.1.0"
+description: "Transforms Monad Organization Logs into OCSF v1.1.0 Schema"
 author: "Monad"
 contributors:
   - "https://github.com/Credgate"
+  - "https://github.com/behobu"
 inputs:
   - "monad-logs"
 tags:
@@ -45,14 +46,38 @@ config:
                   end
               end
             else null end;
+          # v4 calls are logged as POST whatever the caller sent, with the gRPC method
+          # as the resource ("/monad.api.v4.OutputsService/DeleteOutput"). Take the
+          # verb from the method name; everything else keeps the logged method.
+          def verb($method; $resource):
+            if ($resource | type) == "string" and ($resource | startswith("/monad.api.")) then
+              ($resource | split("/") | last)
+              | if test("^(Get|List|Stream)") then "GET"
+                elif test("^Update") then "PATCH"
+                elif test("^(Delete|Remove|Revoke|Unshare|Cancel)") then "DELETE"
+                else $method end
+            else $method end;
 
-          {
+          # API log v1.1.0 (current producer) nests request/response/actor;
+          # flatten it to the legacy v1.0.0 field names this mapping reads.
+          (if (.request | type) == "object" then
+             { id: .request.request_id, timestamp: .timestamp,
+               user_email: (.actor.email // .actor.name),
+               resource: .request.resource, method: .request.method,
+               status: .response.status, client_info: .request.user_agent,
+               client_ip: (.request.ip | if type == "string" then (split(",")[0] // "" | gsub("^\\s+|\\s+$"; "") | if . == "" then null else . end) else . end),
+               log_version: .version }
+           else . end)
+          # Pipeline logs carry no HTTP request and are not API Activity.
+          | if .method == null then . else
+          verb(.method; .resource) as $verb
+          | {
             "activity_id": (
-              if .method == "GET" then 2      # Read
-              elif .method == "POST" then 1    # Create
-              elif .method == "PATCH" then 3   # Update
-              elif .method == "PUT" then 3     # Update
-              elif .method == "DELETE" then 4  # Delete
+              if $verb == "GET" then 2      # Read
+              elif $verb == "POST" then 1    # Create
+              elif $verb == "PATCH" then 3   # Update
+              elif $verb == "PUT" then 3     # Update
+              elif $verb == "DELETE" then 4  # Delete
               else 99                         # Other
               end
             ),
@@ -63,7 +88,7 @@ config:
               }
             },
             "api": {
-              "operation": .method,
+              "operation": $verb,
               "request": {
                 "uid": .id,
                 "protocol": "HTTP",
@@ -84,21 +109,23 @@ config:
                 "version": .log_version,
                 "vendor_name": "Monad"
               },
-              "version": "1.0.0"
+              "profiles": ["cloud"],
+              "version": "1.1.0"
             },
             "cloud": {
               "provider": "Monad"
             },
             "severity_id": 0,
             "type_uid": (6003 * 100 + (
-              if .method == "GET" then 2      # Read
-              elif .method == "POST" then 1    # Create
-              elif .method == "PATCH" then 3   # Update
-              elif .method == "PUT" then 3     # Update
-              elif .method == "DELETE" then 4  # Delete
+              if $verb == "GET" then 2      # Read
+              elif $verb == "POST" then 1    # Create
+              elif $verb == "PATCH" then 3   # Update
+              elif $verb == "PUT" then 3     # Update
+              elif $verb == "DELETE" then 4  # Delete
               else 99                         # Other
               end
             )),
             "category_uid": 6,
             "class_uid": 6003
           }
+          end
